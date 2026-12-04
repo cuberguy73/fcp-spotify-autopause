@@ -1,5 +1,5 @@
 --------------------------------------------------------------------------------
--- Final Cut Pro → Spotify auto-pause (Hammerspoon) — v3
+-- Final Cut Pro → Spotify auto-pause (Hammerspoon) — v3.1
 --
 -- • When the Final Cut Pro timeline starts playing, Spotify pauses.
 -- • When playback stops, Spotify resumes — but only if this script paused it.
@@ -22,6 +22,10 @@
 --     while it's in the background.
 --   • Nothing runs while Final Cut Pro is closed.
 --   • Spotify is controlled with one AppleScript call per action.
+--
+-- Smoothing: pausing is always instant, but resuming waits for a short hold
+-- (menu: Resume Spotify after…). If playback restarts during the hold, Spotify
+-- simply stays paused, so tapping Space quickly sends one pause and one resume.
 --
 -- Install: put this file in ~/.hammerspoon/ and add to ~/.hammerspoon/init.lua:
 --   require("fcp_spotify")
@@ -55,6 +59,16 @@ local CONFIG = {
 local SETTINGS_KEY = "fcpSpotify.enabled"
 local enabled = hs.settings.get(SETTINGS_KEY)
 if enabled == nil then enabled = true end
+
+-- Smoothing: how long to wait after playback stops before resuming Spotify.
+local HOLD_KEY = "fcpSpotify.resumeHold"
+local HOLD_OPTIONS = {
+    { seconds = 0,   label = "Instantly" },
+    { seconds = 0.5, label = "0.5 seconds" },
+    { seconds = 1,   label = "1 second" },
+    { seconds = 2,   label = "2 seconds" },
+}
+local resumeHold = tonumber(hs.settings.get(HOLD_KEY)) or 1
 
 local now = hs.timer.secondsSinceEpoch
 
@@ -226,6 +240,7 @@ local function onStop(reason, delay)
         state.lastNotifyAt = now()
     end
     log.df("stopped (%s)", reason)
+    delay = math.max(delay or 0, resumeHold)
     if state.pausedByUs and not resumeTimer then
         local function doResume()
             resumeTimer = nil
@@ -574,6 +589,20 @@ menu:setMenu(function()
         { title = statusText(), disabled = true },
         { title = "-" },
         { title = "Enabled", checked = enabled, fn = function() setEnabled(not enabled) end },
+        { title = "Resume Spotify after…", menu = (function()
+            local items = {}
+            for _, opt in ipairs(HOLD_OPTIONS) do
+                table.insert(items, {
+                    title = opt.label .. (opt.seconds == 1 and " (default)" or ""),
+                    checked = (resumeHold == opt.seconds),
+                    fn = function()
+                        resumeHold = opt.seconds
+                        hs.settings.set(HOLD_KEY, opt.seconds)
+                    end,
+                })
+            end
+            return items
+        end)() },
         { title = "-" },
         { title = "Show detected timecode fields", fn = function()
             if fcpApp then rescan() end
@@ -606,6 +635,6 @@ if enabled then
     if fcpApp then startClock() end
 end
 updateMenu()
-log.i("FCP → Spotify auto-pause v3 loaded")
+log.i("FCP → Spotify auto-pause v3.1 loaded")
 
 return M
