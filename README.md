@@ -8,7 +8,7 @@ Listen to music while you edit. This [Hammerspoon](https://www.hammerspoon.org) 
 - **Ignores skimming and frame-stepping.** Moving the mouse over the timeline doesn't count as playback, and neither does stepping with the arrow keys (or any key other than Space/J/L), even when held down.
 - **Space/J/L only, if you like.** Turn on **Only pause for Space / J / L** in the ♫ menu to ignore everything else, including clicking the play button.
 - **Ignores typing.** Spaces typed into a title or text field don't trigger it.
-- **Smooth with rapid tapping.** Pausing is instant, but resuming waits for a short hold. Tapping Space several times in a row sends Spotify one pause and one resume instead of flipping it on and off. You can set the hold from the ♫ menu under **Resume Spotify after…**: instantly, 0.5, 1 (default) or 2 seconds.
+- **Smooth with rapid tapping.** Pausing is instant, but resuming waits for a short hold. Tapping Space several times in a row sends Spotify one pause and one resume instead of flipping it on and off. You can set the hold from the ♫ menu under **Resume Spotify after…**: instantly, 0.5 (default), 1 or 2 seconds.
 - **Menu bar toggle.** A ♫ icon turns it on and off, and shows ♫ ⏸ while it's holding Spotify paused.
 
 ## Requirements
@@ -41,7 +41,7 @@ Open a project in Final Cut Pro, then choose **Show detected timecode fields** f
 
 Final Cut Pro has no public "is playing" API, so the script combines two signals:
 
-1. **Keys.** Space, J and L start playback, and Space or K stops it. When you press one of these in Final Cut, Spotify reacts straight away. If the timecode doesn't start moving within about 0.6 seconds (for example, because no project is open), the pause is undone.
+1. **Keys.** Pressed on their own, Space, J and L pause Spotify immediately. If the timeline doesn't start within 0.8 seconds (for example, because no project is open), Spotify comes straight back. If you pressed another key in the last 0.8 seconds, or the cursor is in a text box, it may be typing, so the script waits for the timecode to start moving instead. Typing never moves it. Space or K stops playback straight away.
 2. **The viewer timecode.** If the timecode keeps moving while the mouse is still, that counts as playback. If it stops moving for 0.4 seconds, playback has ended. The script reads it through macOS Accessibility, the same system screen readers use. It reads only the timecode's text. It never captures the screen and doesn't need Screen Recording permission.
 
 ### Keeping it light

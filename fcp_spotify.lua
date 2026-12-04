@@ -1,15 +1,16 @@
 --------------------------------------------------------------------------------
--- Final Cut Pro → Spotify auto-pause (Hammerspoon) — v3.3
+-- Final Cut Pro → Spotify auto-pause (Hammerspoon) — v3.4
 --
 -- • When the Final Cut Pro timeline starts playing, Spotify pauses.
 -- • When playback stops, Spotify resumes — but only if this script paused it.
 --   If you paused Spotify yourself, it stays paused.
 --
 -- How it detects playback:
---   1. Space / J / L in Final Cut arm a short "expect playback" window: Spotify
---      pauses on the very first timecode change after the key (~0.05–0.1 s).
---      Typing a space in a text box never moves the timecode, so it can't pause
---      Spotify. Space / K while playing resume Spotify straight away.
+--   1. Space / J / L in Final Cut pause Spotify instantly when pressed on their
+--      own. If the timeline doesn't start within 0.8 s, Spotify comes straight
+--      back. If you were typing (another key in the last 0.8 s) or the cursor
+--      is in a text box, the script instead waits for the timecode to move,
+--      which typing never does. Space / K while playing stop it straight away.
 --   2. Playback started any other way (clicking the play button) is caught
 --      by watching the viewer timecode through macOS Accessibility. Nothing is
 --      recorded or captured: it only reads the timecode's text.
@@ -53,6 +54,8 @@ local CONFIG = {
     mouseStillFor         = 0.1,  -- mouse moved within this = probably skimming
     stopAfter             = 0.4,  -- timecode still for this long = stopped
     expectPlayWindow      = 0.6,  -- after a play key, the first timecode change counts as playback
+    provisional           = 0.8,  -- instant pause: undo it if the timecode hasn't moved by then
+    typingWindow          = 0.8,  -- another key this recently = probably typing, so confirm first
     suppressAfterKeyStop  = 0.4,  -- ignore trailing timecode changes after a stop key
     keyResumeDelay        = 0.1,  -- resume delay after a stop key (absorbs quick K→L taps)
     keyGrace              = 1.5,  -- after Space/J/K/L, mouse movement isn't treated as skimming
@@ -73,7 +76,7 @@ local HOLD_OPTIONS = {
     { seconds = 1,   label = "1 second" },
     { seconds = 2,   label = "2 seconds" },
 }
-local resumeHold = tonumber(hs.settings.get(HOLD_KEY)) or 1
+local resumeHold = tonumber(hs.settings.get(HOLD_KEY)) or 0.5
 
 -- Only react to Space/J/L, never to playback detected from the timecode alone.
 local KEYS_ONLY_KEY = "fcpSpotify.keysOnly"
@@ -102,6 +105,9 @@ local state = {
     lastChangeAt     = 0,
     firstChangeAt    = nil,
     expectPlayUntil  = 0,
+    provisionalUntil = 0,
+    provisionalKeyAt = 0,
+    anyKeyAt         = 0,
     suppressUntil    = 0,
     -- notification tracking
     mode             = "poll", -- "poll" or "events"
@@ -240,7 +246,7 @@ local function onPlay(reason)
     updateMenu()
 end
 
-local function onStop(reason, delay)
+local function onStop(reason, delay, skipHold)
     state.playing = false
     state.firstChangeAt = nil
     if state.mode == "events" then
@@ -250,7 +256,7 @@ local function onStop(reason, delay)
         state.lastNotifyAt = now()
     end
     log.df("stopped (%s)", reason)
-    delay = math.max(delay or 0, resumeHold)
+    if not skipHold then delay = math.max(delay or 0, resumeHold) end
     if state.pausedByUs and not resumeTimer then
         local function doResume()
             resumeTimer = nil
@@ -451,9 +457,15 @@ local function tick()
     end
 
     -- Stop detection
-    if state.playing
-        and (t - state.lastChangeAt) > CONFIG.stopAfter then
-        onStop("timecode", 0)
+    if state.playing and t > state.provisionalUntil then
+        if state.provisionalUntil > 0 and state.lastChangeAt <= state.provisionalKeyAt then
+            -- Instant pause, but the timeline never started: undo it now.
+            state.provisionalUntil = 0
+            onStop("timeline didn't start", 0, true)
+        elseif (t - state.lastChangeAt) > CONFIG.stopAfter then
+            state.provisionalUntil = 0
+            onStop("timecode", 0)
+        end
     end
 end
 
@@ -487,44 +499,67 @@ local TEXT_ROLES = {
     AXTextField = true, AXTextArea = true, AXComboBox = true, AXSearchField = true,
 }
 
-local function typingInTextField()
-    local ok, role = pcall(function()
+-- Best effort: does the focused element look like somewhere you type?
+-- (Standard text roles, or anything with a text selection / editable text.)
+local function looksLikeTextInput()
+    local ok, result = pcall(function()
         local el = hs.axuielement.systemWideElement():attributeValue("AXFocusedUIElement")
-        return el and el:attributeValue("AXRole")
+        if not el then return false end
+        if TEXT_ROLES[el:attributeValue("AXRole")] then return true end
+        if el:attributeValue("AXSelectedTextRange") ~= nil then return true end
+        return type(el:attributeValue("AXValue")) == "string"
+            and el:isAttributeSettable("AXValue") == true
     end)
-    return ok and TEXT_ROLES[role] == true
+    return ok and result == true
 end
 
-local function handleKey(code)
-    if not enabled or not fcpApp or typingInTextField() then return end
-    local t = now()
+local function startFromKey(t, label, prevKeyAt)
+    state.suppressUntil = 0 -- an explicit play key overrides a recent stop
+    state.nextReadAt = 0    -- check the timecode right away
+    local typing = (t - prevKeyAt) < CONFIG.typingWindow or looksLikeTextInput()
+    if typing then
+        -- Possibly typing: only pause once the timecode actually moves.
+        state.expectPlayUntil = t + CONFIG.expectPlayWindow
+    else
+        -- Deliberate key press: pause now, undo if the timeline doesn't start.
+        state.provisionalUntil = t + CONFIG.provisional
+        state.provisionalKeyAt = t
+        state.lastChangeAt = t
+        onPlay(label)
+    end
+end
+
+local function handleKey(code, t, prevKeyAt)
+    if not enabled or not fcpApp then return end
     if code == KEY_SPACE then
         if state.playing then
+            if looksLikeTextInput() then return end
+            state.provisionalUntil = 0
             state.suppressUntil = t + CONFIG.suppressAfterKeyStop
             onStop("space", CONFIG.keyResumeDelay)
         else
-            state.expectPlayUntil = t + CONFIG.expectPlayWindow
-            state.suppressUntil = 0 -- an explicit play key overrides a recent stop
-            state.nextReadAt = 0 -- check the timecode right away
+            startFromKey(t, "space", prevKeyAt)
         end
     elseif code == KEY_K then
-        if state.playing then
+        if state.playing and not looksLikeTextInput() then
+            state.provisionalUntil = 0
             state.suppressUntil = t + CONFIG.suppressAfterKeyStop
             onStop("K", CONFIG.keyResumeDelay)
         end
     elseif not state.playing then -- J or L
-        state.expectPlayUntil = t + CONFIG.expectPlayWindow
-        state.suppressUntil = 0
-        state.nextReadAt = 0
+        startFromKey(t, code == KEY_J and "J" or "L", prevKeyAt)
     end
 end
 
 M.keyTap = hs.eventtap.new({ hs.eventtap.event.types.keyDown }, function(e)
     if not state.fcpFrontmost then return false end
+    local t = now()
+    local prevKeyAt = state.anyKeyAt
+    state.anyKeyAt = t
     local code = e:getKeyCode()
     if not WATCHED[code] then
         -- Arrows, Home/End etc. move the timecode without playing.
-        state.otherKeyAt = now()
+        state.otherKeyAt = t
         state.expectPlayUntil = 0
         return false
     end
@@ -532,10 +567,10 @@ M.keyTap = hs.eventtap.new({ hs.eventtap.event.types.keyDown }, function(e)
     if f.cmd or f.ctrl or f.alt or e:getProperty(hs.eventtap.event.properties.keyboardEventAutorepeat) == 1 then
         return false
     end
-    state.lastKey = now()
+    state.lastKey = t
     -- Handle outside the event tap so the keystroke reaches Final Cut without delay.
     hs.timer.doAfter(0, function()
-        local ok, err = pcall(handleKey, code)
+        local ok, err = pcall(handleKey, code, t, prevKeyAt)
         if not ok then log.e("key error: " .. tostring(err)) end
     end)
     return false
@@ -623,7 +658,7 @@ menu:setMenu(function()
             local items = {}
             for _, opt in ipairs(HOLD_OPTIONS) do
                 table.insert(items, {
-                    title = opt.label .. (opt.seconds == 1 and " (default)" or ""),
+                    title = opt.label .. (opt.seconds == 0.5 and " (default)" or ""),
                     checked = (resumeHold == opt.seconds),
                     fn = function()
                         resumeHold = opt.seconds
@@ -665,6 +700,6 @@ if enabled then
     if fcpApp then startClock() end
 end
 updateMenu()
-log.i("FCP → Spotify auto-pause v3.3 loaded")
+log.i("FCP → Spotify auto-pause v3.4 loaded")
 
 return M
