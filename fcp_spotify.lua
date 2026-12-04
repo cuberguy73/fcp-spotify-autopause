@@ -1,17 +1,27 @@
 --------------------------------------------------------------------------------
--- Final Cut Pro → Spotify auto-pause (Hammerspoon) — v2 (faster)
+-- Final Cut Pro → Spotify auto-pause (Hammerspoon) — v3
 --
 -- • When the Final Cut Pro timeline starts playing, Spotify pauses.
 -- • When playback stops, Spotify resumes — but only if this script paused it.
 --   If you paused Spotify yourself, it stays paused.
 --
--- How it's fast:
+-- How it detects playback:
 --   1. Space / J / K / L in Final Cut act instantly (predicted from the key),
 --      then the viewer timecode confirms it. If playback didn't really start,
 --      Spotify is put back within ~0.6 s.
---   2. Playback started any other way (clicking play) is caught by watching the
---      viewer timecode via macOS Accessibility, polled every 50 ms.
---   3. Spotify is controlled with one AppleScript call per action.
+--   2. Playback started any other way (clicking play, end of timeline) is caught
+--      by watching the viewer timecode through macOS Accessibility. Nothing is
+--      recorded or captured: it only reads the timecode's text.
+--
+-- How it stays light:
+--   • Event mode: if Final Cut sends "value changed" notifications for the
+--     timecode, the script listens for those instead of asking repeatedly, and
+--     only double-checks once a second.
+--   • Poll mode (fallback): if notifications don't arrive or get missed, it reads
+--     the timecode every 50 ms while Final Cut is in front, and every 250 ms
+--     while it's in the background.
+--   • Nothing runs while Final Cut Pro is closed.
+--   • Spotify is controlled with one AppleScript call per action.
 --
 -- Install: put this file in ~/.hammerspoon/ and add to ~/.hammerspoon/init.lua:
 --   require("fcp_spotify")
@@ -23,15 +33,23 @@ fcpSpotify = M -- global reference so timers/watchers aren't garbage-collected
 local log = hs.logger.new("fcpSpotify", "info")
 
 local CONFIG = {
-    pollInterval    = 0.05, -- seconds between timecode checks
-    confirmWindow   = 0.4,  -- two timecode changes within this = playing (non-key starts)
-    stopAfter       = 0.4,  -- timecode still for this long = stopped
-    provisional     = 0.6,  -- after a play key, how long to wait for the timecode to move
-    suppressAfterKeyStop = 0.4, -- ignore trailing timecode changes after a stop key
-    keyResumeDelay  = 0.1,  -- resume delay after a stop key (absorbs quick K→L taps)
-    keyGrace        = 1.5,  -- after Space/J/K/L, mouse movement isn't treated as skimming
-    idleRescan      = 60,   -- re-find the timecode field this often while idle
-    emptyRescan     = 3,    -- retry finding it this often if none was found
+    tickInterval          = 0.05, -- internal clock (cheap: timers + mouse position only)
+    pollInterval          = 0.05, -- poll mode, Final Cut in front or playing
+    backgroundPollInterval = 0.25, -- poll mode, Final Cut in the background and idle
+    watchdogInterval      = 1.0,  -- event mode safety check
+    notifyMatchWindow     = 0.12, -- a poll-seen change "matches" a notification within this
+    notifyMatchesNeeded   = 10,   -- matched changes before switching to event mode
+    notifyMissesAllowed   = 3,    -- unmatched changes before giving up on notifications
+    confirmWindow         = 0.4,  -- two timecode changes within this = playing (non-key starts)
+    minChangeGap          = 0.03, -- ignore near-simultaneous changes (e.g. two viewers at once)
+    mouseStillFor         = 0.1,  -- mouse moved within this = probably skimming
+    stopAfter             = 0.4,  -- timecode still for this long = stopped
+    provisional           = 0.6,  -- after a play key, how long to wait for the timecode to move
+    suppressAfterKeyStop  = 0.4,  -- ignore trailing timecode changes after a stop key
+    keyResumeDelay        = 0.1,  -- resume delay after a stop key (absorbs quick K→L taps)
+    keyGrace              = 1.5,  -- after Space/J/K/L, mouse movement isn't treated as skimming
+    idleRescan            = 60,   -- re-find the timecode field this often (Final Cut in front, idle)
+    emptyRescan           = 3,    -- retry finding it this often if none was found
 }
 
 local SETTINGS_KEY = "fcpSpotify.enabled"
@@ -42,22 +60,31 @@ local now = hs.timer.secondsSinceEpoch
 
 local fcpApp      = nil
 local elements    = {}
-local pollTimer   = nil
+local tickTimer   = nil
 local resumeTimer = nil
 local menu        = nil
 local updateMenu -- forward declaration
 
 local state = {
-    playing         = false,
-    pausedByUs      = false,
-    last            = {},
-    lastMouse       = nil,
-    lastKey         = 0,
-    lastScan        = 0,
-    lastChangeAt    = 0,
-    firstChangeAt   = nil,
+    playing          = false,
+    pausedByUs       = false,
+    fcpFrontmost     = false,
+    last             = {},
+    lastMouse        = nil,
+    mouseMovedAt     = 0,
+    lastKey          = 0,
+    lastScan         = 0,
+    nextReadAt       = 0,
+    lastChangeAt     = 0,
+    firstChangeAt    = nil,
     provisionalUntil = 0,
-    suppressUntil   = 0,
+    suppressUntil    = 0,
+    -- notification tracking
+    mode             = "poll", -- "poll" or "events"
+    lastNotifyAt     = 0,
+    notifyMatches    = 0,
+    notifyMisses     = 0,
+    notifyUnreliable = false,
 }
 
 --------------------------------------------------------------------------------
@@ -127,20 +154,11 @@ local function readValues()
     return vals
 end
 
-local function rescan()
-    state.lastScan = now()
-    elements = {}
-    if not fcpApp then return end
-    local axApp = hs.axuielement.applicationElement(fcpApp)
-    if not axApp then return end
-    local ok, wins = pcall(function() return axApp:attributeValue("AXWindows") end)
-    local found = {}
-    if ok and wins then
-        for _, w in ipairs(wins) do scan(w, 0, found) end
+local function differs(a, b)
+    for i, v in ipairs(a) do
+        if b[i] ~= v then return true end
     end
-    elements = found
-    state.last = readValues() or {}
-    log.df("Found %d timecode field(s)", #found)
+    return false
 end
 
 --------------------------------------------------------------------------------
@@ -201,6 +219,12 @@ end
 local function onStop(reason, delay)
     state.playing = false
     state.firstChangeAt = nil
+    if state.mode == "events" then
+        -- Event mode skips reads during playback; refresh once so the watchdog
+        -- doesn't mistake the new position for a missed notification.
+        state.last = readValues() or state.last
+        state.lastNotifyAt = now()
+    end
     log.df("stopped (%s)", reason)
     if state.pausedByUs and not resumeTimer then
         local function doResume()
@@ -221,74 +245,199 @@ local function onStop(reason, delay)
     updateMenu()
 end
 
+-- Mouse movement (no Final Cut involvement, very cheap)
+local function sampleMouse(t)
+    local m = hs.mouse.absolutePosition()
+    local lm = state.lastMouse
+    if lm and (math.abs(m.x - lm.x) + math.abs(m.y - lm.y)) > 1 then
+        state.mouseMovedAt = t
+    end
+    state.lastMouse = m
+end
+
+-- Called whenever the timecode is seen to change, from a poll or a notification.
+local function onTimecodeChange(t, source)
+    state.lastChangeAt = t
+    if state.playing or t < state.suppressUntil then return end
+    sampleMouse(t) -- a notification can arrive between clock ticks
+    local mouseMoved = (t - state.mouseMovedAt) < CONFIG.mouseStillFor
+    local recentKey = (t - state.lastKey) < CONFIG.keyGrace
+    if mouseMoved and not recentKey then
+        state.firstChangeAt = nil -- probably skimming
+        return
+    end
+    local first = state.firstChangeAt
+    if first and (t - first) <= CONFIG.confirmWindow then
+        if (t - first) >= CONFIG.minChangeGap then onPlay("timecode, " .. source) end
+    else
+        state.firstChangeAt = t
+    end
+end
+
 --------------------------------------------------------------------------------
--- Polling loop (confirms key predictions, catches clicks / end of timeline)
+-- Accessibility notifications (event mode)
 --------------------------------------------------------------------------------
+
+local function stopObserver()
+    if M.observer then
+        pcall(function() M.observer:stop() end)
+        M.observer = nil
+    end
+end
+
+local function onNotification()
+    local t = now()
+    state.lastNotifyAt = t
+    if state.mode ~= "events" or not enabled then return end
+    if state.playing then
+        -- Already playing: the notification itself is proof of movement, no read needed.
+        state.lastChangeAt = t
+        return
+    end
+    local vals = readValues()
+    if vals and differs(vals, state.last) then
+        state.last = vals
+        onTimecodeChange(t, "event")
+    end
+end
+
+local function startObserver()
+    stopObserver()
+    if not fcpApp or #elements == 0 then return end
+    local ok, err = pcall(function()
+        local obs = hs.axuielement.observer.new(fcpApp:pid())
+        obs:callback(function() onNotification() end)
+        local added = 0
+        for _, el in ipairs(elements) do
+            if pcall(function() obs:addWatcher(el, "AXValueChanged") end) then
+                added = added + 1
+            end
+        end
+        if added > 0 then
+            obs:start()
+            M.observer = obs
+        end
+    end)
+    if not ok then log.df("observer unavailable: %s", tostring(err)) end
+end
+
+local function resetNotifyTracking()
+    state.mode = "poll"
+    state.notifyMatches = 0
+    state.notifyMisses = 0
+    state.notifyUnreliable = false
+    state.lastNotifyAt = 0
+end
+
+local function rescan()
+    state.lastScan = now()
+    elements = {}
+    stopObserver()
+    resetNotifyTracking()
+    if not fcpApp then return end
+    local axApp = hs.axuielement.applicationElement(fcpApp)
+    if not axApp then return end
+    local ok, wins = pcall(function() return axApp:attributeValue("AXWindows") end)
+    local found = {}
+    if ok and wins then
+        for _, w in ipairs(wins) do scan(w, 0, found) end
+    end
+    elements = found
+    state.last = readValues() or {}
+    startObserver()
+    log.df("Found %d timecode field(s); listening for notifications: %s",
+        #found, tostring(M.observer ~= nil))
+end
+
+--------------------------------------------------------------------------------
+-- Clock: mouse tracking, timecode reads (poll or watchdog), stop detection
+--------------------------------------------------------------------------------
+
+local function readInterval()
+    if state.mode == "events" then return CONFIG.watchdogInterval end
+    if state.playing or state.fcpFrontmost then return CONFIG.pollInterval end
+    return CONFIG.backgroundPollInterval
+end
 
 local function tick()
     if not enabled or not fcpApp then return end
     local t = now()
 
+    sampleMouse(t)
+
+    -- (Re)find the timecode field
     if not state.playing then
         local since = t - state.lastScan
-        if (#elements == 0 and since > CONFIG.emptyRescan) or since > CONFIG.idleRescan then
+        if (#elements == 0 and since > CONFIG.emptyRescan)
+            or (state.fcpFrontmost and since > CONFIG.idleRescan) then
             rescan()
             return
         end
     end
     if #elements == 0 then return end
 
-    local vals = readValues()
-    if not vals then
-        if not state.playing then rescan() end
-        return
-    end
-
-    local changed = false
-    for i, v in ipairs(vals) do
-        if state.last[i] ~= v then changed = true break end
-    end
-    state.last = vals
-
-    local m = hs.mouse.absolutePosition()
-    local lm = state.lastMouse
-    local mouseMoved = lm ~= nil and (math.abs(m.x - lm.x) + math.abs(m.y - lm.y)) > 1
-    state.lastMouse = m
-
-    if changed then
-        state.lastChangeAt = t
-        if not state.playing and t >= state.suppressUntil then
-            local recentKey = (t - state.lastKey) < CONFIG.keyGrace
-            if (not mouseMoved) or recentKey then
-                if state.firstChangeAt and (t - state.firstChangeAt) <= CONFIG.confirmWindow then
-                    onPlay("timecode")
-                else
-                    state.firstChangeAt = t
+    -- Read the timecode when due
+    if t >= state.nextReadAt then
+        state.nextReadAt = t + readInterval() - CONFIG.tickInterval / 2
+        local vals = readValues()
+        if not vals then
+            if not state.playing then rescan() end
+            return
+        end
+        if differs(vals, state.last) then
+            state.last = vals
+            if state.mode == "poll" then
+                -- Learn whether notifications are reliable for this field.
+                if not state.notifyUnreliable then
+                    if (t - state.lastNotifyAt) < CONFIG.notifyMatchWindow then
+                        state.notifyMatches = state.notifyMatches + 1
+                    else
+                        state.notifyMisses = state.notifyMisses + 1
+                    end
+                    if state.notifyMisses >= CONFIG.notifyMissesAllowed then
+                        state.notifyUnreliable = true
+                        log.i("Timecode notifications not reliable here, using polling")
+                    elseif state.notifyMatches >= CONFIG.notifyMatchesNeeded then
+                        state.mode = "events"
+                        log.i("Switched to event mode (listening for timecode changes)")
+                    end
                 end
-            else
-                state.firstChangeAt = nil -- probably skimming
+                onTimecodeChange(t, "poll")
+            elseif (t - state.lastNotifyAt) > CONFIG.watchdogInterval * 0.5 then
+                -- Event mode, but the watchdog saw a change no notification reported.
+                state.mode = "poll"
+                state.notifyUnreliable = true
+                state.nextReadAt = t + CONFIG.pollInterval
+                log.i("Missed a timecode notification, falling back to polling")
+                onTimecodeChange(t, "watchdog")
             end
         end
-    elseif state.playing
+    end
+
+    -- Stop detection
+    if state.playing
         and t > state.provisionalUntil
         and (t - state.lastChangeAt) > CONFIG.stopAfter then
         onStop("timecode", 0)
     end
 end
 
-local function startPolling()
-    if pollTimer then pollTimer:stop() end
+local function startClock()
+    if tickTimer then tickTimer:stop() end
     state.lastScan = 0
-    pollTimer = hs.timer.doEvery(CONFIG.pollInterval, function()
+    state.nextReadAt = 0
+    tickTimer = hs.timer.doEvery(CONFIG.tickInterval, function()
         local ok, err = pcall(tick)
         if not ok then log.e("tick error: " .. tostring(err)) end
     end)
 end
 
-local function stopPolling()
-    if pollTimer then pollTimer:stop() pollTimer = nil end
+local function stopClock()
+    if tickTimer then tickTimer:stop() tickTimer = nil end
+    stopObserver()
     if state.playing then onStop("Final Cut closed", 0) end
     elements = {}
+    resetNotifyTracking()
 end
 
 --------------------------------------------------------------------------------
@@ -342,7 +491,7 @@ M.keyTap = hs.eventtap.new({ hs.eventtap.event.types.keyDown }, function(e)
     if f.cmd or f.ctrl or f.alt or e:getProperty(hs.eventtap.event.properties.keyboardEventAutorepeat) == 1 then
         return false
     end
-    if not isFCP(hs.application.frontmostApplication()) then return false end
+    if not state.fcpFrontmost then return false end
     state.lastKey = now()
     -- Handle outside the event tap so the keystroke reaches Final Cut without delay.
     hs.timer.doAfter(0, function()
@@ -353,17 +502,25 @@ M.keyTap = hs.eventtap.new({ hs.eventtap.event.types.keyDown }, function(e)
 end)
 
 --------------------------------------------------------------------------------
--- Final Cut launch / quit
+-- Final Cut launch / quit / front / back
 --------------------------------------------------------------------------------
 
-M.appWatcher = hs.application.watcher.new(function(name, event, app)
+local W = hs.application.watcher
+
+M.appWatcher = W.new(function(name, event, app)
+    if event == W.activated then
+        state.fcpFrontmost = isFCP(app, name)
+        if state.fcpFrontmost then state.nextReadAt = 0 end
+        return
+    end
     if not isFCP(app, name) then return end
-    if event == hs.application.watcher.launched then
+    if event == W.launched then
         fcpApp = app
-        if enabled then startPolling() end
-    elseif event == hs.application.watcher.terminated then
-        stopPolling()
+        if enabled then startClock() end
+    elseif event == W.terminated then
+        stopClock()
         fcpApp = nil
+        state.fcpFrontmost = false
     end
     updateMenu()
 end)
@@ -377,12 +534,18 @@ local function setEnabled(on)
     hs.settings.set(SETTINGS_KEY, on)
     if on then
         M.keyTap:start()
-        if fcpApp then startPolling() end
+        if fcpApp then startClock() end
     else
-        stopPolling()
+        stopClock()
         M.keyTap:stop()
     end
     updateMenu()
+end
+
+local function modeText()
+    if state.mode == "events" then return "listening for changes" end
+    if state.notifyUnreliable then return "polling" end
+    return "polling, checking for notifications"
 end
 
 local function statusText()
@@ -392,7 +555,7 @@ local function statusText()
     if state.playing then
         return state.pausedByUs and "Timeline playing (Spotify paused)" or "Timeline playing"
     end
-    return "Watching timeline"
+    return "Watching timeline (" .. modeText() .. ")"
 end
 
 updateMenu = function()
@@ -437,11 +600,12 @@ hs.autoLaunch(true)         -- launch Hammerspoon at login
 
 M.appWatcher:start()
 fcpApp = findFCP()
+state.fcpFrontmost = isFCP(hs.application.frontmostApplication())
 if enabled then
     M.keyTap:start()
-    if fcpApp then startPolling() end
+    if fcpApp then startClock() end
 end
 updateMenu()
-log.i("FCP → Spotify auto-pause v2 loaded")
+log.i("FCP → Spotify auto-pause v3 loaded")
 
 return M

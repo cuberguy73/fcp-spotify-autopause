@@ -40,7 +40,14 @@ Open a project in Final Cut Pro, then choose **Show detected timecode fields** f
 Final Cut Pro has no public "is playing" API, so the script combines two signals:
 
 1. **Keys.** Space, J and L start playback, and Space or K stops it. When you press one of these in Final Cut, Spotify reacts straight away. If the timecode doesn't start moving within about 0.6 seconds (for example, because no project is open), the pause is undone.
-2. **The viewer timecode.** The script reads it through macOS Accessibility every 50 ms. If it keeps moving while the mouse is still, that counts as playback. If it stops moving for 0.4 seconds, playback has ended.
+2. **The viewer timecode.** If the timecode keeps moving while the mouse is still, that counts as playback. If it stops moving for 0.4 seconds, playback has ended. The script reads it through macOS Accessibility, the same system screen readers use. It reads only the timecode's text. It never captures the screen and doesn't need Screen Recording permission.
+
+### Keeping it light
+
+- **Event mode.** If Final Cut sends a notification whenever the timecode changes, the script listens for those instead of checking repeatedly. It double-checks only once a second.
+- **Poll mode.** If those notifications never arrive, or one gets missed, the script falls back to reading the timecode itself. It reads every 50 ms while Final Cut is in front and every 250 ms while it's in the background.
+- **Picking a mode.** The script starts in poll mode and switches to event mode once it has confirmed that the notifications are reliable. The ♫ menu shows which mode is active.
+- **Final Cut closed.** Nothing runs while Final Cut Pro is closed.
 
 Spotify is controlled with a single AppleScript call per action. The script never launches Spotify if it isn't already open.
 
