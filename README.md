@@ -2,7 +2,7 @@
 
 Listen to music while you edit. This [Hammerspoon](https://www.hammerspoon.org) script pauses Spotify when your Final Cut Pro timeline starts playing, then resumes it when you stop.
 
-- **Instant with the keyboard.** Space, J, K and L act the moment you press them.
+- **Instant with the keyboard.** Space, J, K and L act the moment you press them. Typing a space in a text box doesn't count.
 - **Also catches clicks.** Pressing the viewer's play button, or reaching the end of the timeline, is detected by watching the viewer timecode.
 - **Leaves your choices alone.** Spotify only resumes if the script paused it. If you paused Spotify yourself, it stays paused.
 - **Ignores skimming and frame-stepping.** Moving the mouse over the timeline doesn't count as playback, and neither does stepping with the arrow keys (or any key other than Space/J/L), even when held down.
