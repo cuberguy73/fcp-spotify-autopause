@@ -1,0 +1,63 @@
+# fcp-spotify-autopause
+
+Listen to music while you edit. This [Hammerspoon](https://www.hammerspoon.org) script pauses Spotify when your Final Cut Pro timeline starts playing, then resumes it when you stop.
+
+- **Instant with the keyboard.** Space, J, K and L act the moment you press them.
+- **Also catches clicks.** Pressing the viewer's play button, or reaching the end of the timeline, is detected by watching the viewer timecode.
+- **Leaves your choices alone.** Spotify only resumes if the script paused it. If you paused Spotify yourself, it stays paused.
+- **Ignores skimming.** Moving the mouse over the timeline doesn't count as playback.
+- **Ignores typing.** Spaces typed into a title or text field don't trigger it.
+- **Menu bar toggle.** A ♫ icon turns it on and off, and shows ♫ ⏸ while it's holding Spotify paused.
+
+## Requirements
+
+- macOS
+- [Hammerspoon](https://www.hammerspoon.org)
+- The Spotify desktop app (the web player isn't supported)
+- Final Cut Pro (perpetual, trial and Creator Studio versions are all detected)
+
+## Install
+
+1. Install Hammerspoon, either from the website or with `brew install --cask hammerspoon`.
+2. Copy `fcp_spotify.lua` into `~/.hammerspoon/`.
+3. Add this line to `~/.hammerspoon/init.lua`, creating the file if needed:
+
+   ```lua
+   require("fcp_spotify")
+   ```
+
+4. Choose **Reload Config** from the Hammerspoon menu.
+5. When macOS asks, allow **Accessibility** access for Hammerspoon. The first time the script pauses Spotify, also allow Hammerspoon to **control Spotify**.
+
+The script turns on Hammerspoon's "launch at login" setting so it's always running.
+
+## Check it's working
+
+Open a project in Final Cut Pro, then choose **Show detected timecode fields** from the ♫ menu. You should see your viewer's timecode. If it says "None found", open the **Hammerspoon Console** from the same menu and file an issue with what it shows.
+
+## How it works
+
+Final Cut Pro has no public "is playing" API, so the script combines two signals:
+
+1. **Keys.** Space, J and L start playback, and Space or K stops it. When you press one of these in Final Cut, Spotify reacts straight away. If the timecode doesn't start moving within about 0.6 seconds (for example, because no project is open), the pause is undone.
+2. **The viewer timecode.** The script reads it through macOS Accessibility every 50 ms. If it keeps moving while the mouse is still, that counts as playback. If it stops moving for 0.4 seconds, playback has ended.
+
+Spotify is controlled with a single AppleScript call per action. The script never launches Spotify if it isn't already open.
+
+## Tuning
+
+Timings are in the `CONFIG` table at the top of `fcp_spotify.lua`. You can turn on **Debug logging** in the ♫ menu to see what the script detects in the Hammerspoon Console.
+
+## Known limits
+
+- It uses Final Cut's default Space/J/K/L shortcuts. If you've remapped playback, update the key codes in the script.
+- Full-screen playback may not be detected, because the viewer timecode isn't on screen.
+- If you click play and keep moving the mouse, the pause waits until the mouse is still.
+
+## Acknowledgements
+
+The timecode-watching approach is inspired by [CommandPost](https://github.com/CommandPost/CommandPost).
+
+## License
+
+[MIT](LICENSE)
