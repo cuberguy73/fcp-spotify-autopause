@@ -1,14 +1,15 @@
 --------------------------------------------------------------------------------
--- Final Cut Pro → Spotify auto-pause (Hammerspoon) — v3.1
+-- Final Cut Pro → Spotify auto-pause (Hammerspoon) — v3.2
 --
 -- • When the Final Cut Pro timeline starts playing, Spotify pauses.
 -- • When playback stops, Spotify resumes — but only if this script paused it.
 --   If you paused Spotify yourself, it stays paused.
 --
 -- How it detects playback:
---   1. Space / J / K / L in Final Cut act instantly (predicted from the key),
---      then the viewer timecode confirms it. If playback didn't really start,
---      Spotify is put back within ~0.6 s.
+--   1. Space / J / L in Final Cut arm a short "expect playback" window: Spotify
+--      pauses on the very first timecode change after the key (~0.05–0.1 s).
+--      Typing a space in a text box never moves the timecode, so it can't pause
+--      Spotify. Space / K while playing resume Spotify straight away.
 --   2. Playback started any other way (clicking play, end of timeline) is caught
 --      by watching the viewer timecode through macOS Accessibility. Nothing is
 --      recorded or captured: it only reads the timecode's text.
@@ -48,7 +49,7 @@ local CONFIG = {
     minChangeGap          = 0.03, -- ignore near-simultaneous changes (e.g. two viewers at once)
     mouseStillFor         = 0.1,  -- mouse moved within this = probably skimming
     stopAfter             = 0.4,  -- timecode still for this long = stopped
-    provisional           = 0.6,  -- after a play key, how long to wait for the timecode to move
+    expectPlayWindow      = 0.6,  -- after a play key, the first timecode change counts as playback
     suppressAfterKeyStop  = 0.4,  -- ignore trailing timecode changes after a stop key
     keyResumeDelay        = 0.1,  -- resume delay after a stop key (absorbs quick K→L taps)
     keyGrace              = 1.5,  -- after Space/J/K/L, mouse movement isn't treated as skimming
@@ -91,7 +92,7 @@ local state = {
     nextReadAt       = 0,
     lastChangeAt     = 0,
     firstChangeAt    = nil,
-    provisionalUntil = 0,
+    expectPlayUntil  = 0,
     suppressUntil    = 0,
     -- notification tracking
     mode             = "poll", -- "poll" or "events"
@@ -274,6 +275,12 @@ end
 local function onTimecodeChange(t, source)
     state.lastChangeAt = t
     if state.playing or t < state.suppressUntil then return end
+    if t < state.expectPlayUntil then
+        -- Space/J/L was just pressed: the first movement confirms playback.
+        state.expectPlayUntil = 0
+        onPlay("key, confirmed by " .. source)
+        return
+    end
     sampleMouse(t) -- a notification can arrive between clock ticks
     local mouseMoved = (t - state.mouseMovedAt) < CONFIG.mouseStillFor
     local recentKey = (t - state.lastKey) < CONFIG.keyGrace
@@ -431,7 +438,6 @@ local function tick()
 
     -- Stop detection
     if state.playing
-        and t > state.provisionalUntil
         and (t - state.lastChangeAt) > CONFIG.stopAfter then
         onStop("timecode", 0)
     end
@@ -483,9 +489,9 @@ local function handleKey(code)
             state.suppressUntil = t + CONFIG.suppressAfterKeyStop
             onStop("space", CONFIG.keyResumeDelay)
         else
-            state.provisionalUntil = t + CONFIG.provisional
-            state.lastChangeAt = t
-            onPlay("space")
+            state.expectPlayUntil = t + CONFIG.expectPlayWindow
+            state.suppressUntil = 0 -- an explicit play key overrides a recent stop
+            state.nextReadAt = 0 -- check the timecode right away
         end
     elseif code == KEY_K then
         if state.playing then
@@ -493,9 +499,9 @@ local function handleKey(code)
             onStop("K", CONFIG.keyResumeDelay)
         end
     elseif not state.playing then -- J or L
-        state.provisionalUntil = t + CONFIG.provisional
-        state.lastChangeAt = t
-        onPlay(code == KEY_J and "J" or "L")
+        state.expectPlayUntil = t + CONFIG.expectPlayWindow
+        state.suppressUntil = 0
+        state.nextReadAt = 0
     end
 end
 
@@ -635,6 +641,6 @@ if enabled then
     if fcpApp then startClock() end
 end
 updateMenu()
-log.i("FCP → Spotify auto-pause v3.1 loaded")
+log.i("FCP → Spotify auto-pause v3.2 loaded")
 
 return M
