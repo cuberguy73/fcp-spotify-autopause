@@ -5,7 +5,8 @@ Listen to music while you edit. This [Hammerspoon](https://www.hammerspoon.org) 
 - **Instant with the keyboard.** Space, J, K and L act the moment you press them.
 - **Also catches clicks.** Pressing the viewer's play button, or reaching the end of the timeline, is detected by watching the viewer timecode.
 - **Leaves your choices alone.** Spotify only resumes if the script paused it. If you paused Spotify yourself, it stays paused.
-- **Ignores skimming.** Moving the mouse over the timeline doesn't count as playback.
+- **Ignores skimming and frame-stepping.** Moving the mouse over the timeline doesn't count as playback, and neither does stepping with the arrow keys (or any key other than Space/J/L), even when held down.
+- **Space/J/L only, if you like.** Turn on **Only pause for Space / J / L** in the ♫ menu to ignore everything else, including clicking the play button.
 - **Ignores typing.** Spaces typed into a title or text field don't trigger it.
 - **Smooth with rapid tapping.** Pausing is instant, but resuming waits for a short hold. Tapping Space several times in a row sends Spotify one pause and one resume instead of flipping it on and off. You can set the hold from the ♫ menu under **Resume Spotify after…**: instantly, 0.5, 1 (default) or 2 seconds.
 - **Menu bar toggle.** A ♫ icon turns it on and off, and shows ♫ ⏸ while it's holding Spotify paused.

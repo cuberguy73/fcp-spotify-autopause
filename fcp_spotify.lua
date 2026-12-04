@@ -1,5 +1,5 @@
 --------------------------------------------------------------------------------
--- Final Cut Pro → Spotify auto-pause (Hammerspoon) — v3.2
+-- Final Cut Pro → Spotify auto-pause (Hammerspoon) — v3.3
 --
 -- • When the Final Cut Pro timeline starts playing, Spotify pauses.
 -- • When playback stops, Spotify resumes — but only if this script paused it.
@@ -10,9 +10,12 @@
 --      pauses on the very first timecode change after the key (~0.05–0.1 s).
 --      Typing a space in a text box never moves the timecode, so it can't pause
 --      Spotify. Space / K while playing resume Spotify straight away.
---   2. Playback started any other way (clicking play, end of timeline) is caught
+--   2. Playback started any other way (clicking the play button) is caught
 --      by watching the viewer timecode through macOS Accessibility. Nothing is
 --      recorded or captured: it only reads the timecode's text.
+--      Stepping with the arrow keys (or any other key) doesn't count: any key
+--      other than Space/J/L blocks this for half a second. The menu option
+--      "Only pause for Space / J / L" turns this detection off completely.
 --
 -- How it stays light:
 --   • Event mode: if Final Cut sends "value changed" notifications for the
@@ -53,6 +56,7 @@ local CONFIG = {
     suppressAfterKeyStop  = 0.4,  -- ignore trailing timecode changes after a stop key
     keyResumeDelay        = 0.1,  -- resume delay after a stop key (absorbs quick K→L taps)
     keyGrace              = 1.5,  -- after Space/J/K/L, mouse movement isn't treated as skimming
+    otherKeyQuiet         = 0.5,  -- after any other key (arrows etc.), ignore timecode movement
     idleRescan            = 60,   -- re-find the timecode field this often (Final Cut in front, idle)
     emptyRescan           = 3,    -- retry finding it this often if none was found
 }
@@ -71,6 +75,10 @@ local HOLD_OPTIONS = {
 }
 local resumeHold = tonumber(hs.settings.get(HOLD_KEY)) or 1
 
+-- Only react to Space/J/L, never to playback detected from the timecode alone.
+local KEYS_ONLY_KEY = "fcpSpotify.keysOnly"
+local keysOnly = hs.settings.get(KEYS_ONLY_KEY) == true
+
 local now = hs.timer.secondsSinceEpoch
 
 local fcpApp      = nil
@@ -88,6 +96,7 @@ local state = {
     lastMouse        = nil,
     mouseMovedAt     = 0,
     lastKey          = 0,
+    otherKeyAt       = 0,
     lastScan         = 0,
     nextReadAt       = 0,
     lastChangeAt     = 0,
@@ -279,6 +288,11 @@ local function onTimecodeChange(t, source)
         -- Space/J/L was just pressed: the first movement confirms playback.
         state.expectPlayUntil = 0
         onPlay("key, confirmed by " .. source)
+        return
+    end
+    -- Without a play key, movement only counts if nothing else explains it.
+    if keysOnly or (t - state.otherKeyAt) < CONFIG.otherKeyQuiet then
+        state.firstChangeAt = nil -- stepping with arrows / other keys
         return
     end
     sampleMouse(t) -- a notification can arrive between clock ticks
@@ -506,13 +520,18 @@ local function handleKey(code)
 end
 
 M.keyTap = hs.eventtap.new({ hs.eventtap.event.types.keyDown }, function(e)
+    if not state.fcpFrontmost then return false end
     local code = e:getKeyCode()
-    if not WATCHED[code] then return false end
+    if not WATCHED[code] then
+        -- Arrows, Home/End etc. move the timecode without playing.
+        state.otherKeyAt = now()
+        state.expectPlayUntil = 0
+        return false
+    end
     local f = e:getFlags()
     if f.cmd or f.ctrl or f.alt or e:getProperty(hs.eventtap.event.properties.keyboardEventAutorepeat) == 1 then
         return false
     end
-    if not state.fcpFrontmost then return false end
     state.lastKey = now()
     -- Handle outside the event tap so the keystroke reaches Final Cut without delay.
     hs.timer.doAfter(0, function()
@@ -595,6 +614,11 @@ menu:setMenu(function()
         { title = statusText(), disabled = true },
         { title = "-" },
         { title = "Enabled", checked = enabled, fn = function() setEnabled(not enabled) end },
+        { title = "Only pause for Space / J / L", checked = keysOnly, fn = function()
+            keysOnly = not keysOnly
+            hs.settings.set(KEYS_ONLY_KEY, keysOnly)
+            state.firstChangeAt = nil
+        end },
         { title = "Resume Spotify after…", menu = (function()
             local items = {}
             for _, opt in ipairs(HOLD_OPTIONS) do
@@ -641,6 +665,6 @@ if enabled then
     if fcpApp then startClock() end
 end
 updateMenu()
-log.i("FCP → Spotify auto-pause v3.2 loaded")
+log.i("FCP → Spotify auto-pause v3.3 loaded")
 
 return M
